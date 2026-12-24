@@ -25,6 +25,7 @@ except ImportError:
     print("fastf1 required", file=sys.stderr)
     raise
 
+ROOT = Path(__file__).resolve().parent.parent
 RAW_STEP_S = 0.5
 
 
@@ -185,11 +186,11 @@ def main():
     parser.add_argument("--catalog-only", action="store_true")
     args = parser.parse_args()
 
-    out_dir = Path("apex/data/races")
+    out_dir = ROOT / "data/races"
     out_dir.mkdir(parents=True, exist_ok=True)
-    catalog_path = Path("apex/data/races.json")
+    catalog_path = ROOT / "data/races.json"
     if not args.catalog_only:
-        cache = Path("apex/.fastf1-cache")
+        cache = ROOT / ".fastf1-cache"
         cache.mkdir(parents=True, exist_ok=True)
         fastf1.Cache.enable_cache(str(cache))
         fastf1.set_log_level("ERROR")
