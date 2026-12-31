@@ -1,7 +1,13 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { Play, Pause, RotateCcw, Volume2, VolumeX } from 'lucide';
+import { Play, Pause, RotateCcw, SkipForward, Volume2, VolumeX } from 'lucide';
+import { buildTrackMetrics, expandRace, pointAt } from './telemetry.js';
+import {
+  createLaneSolver, lifeSampleAt, nextRestart, phaseAt, planLifecycles, planStartGrid, rankCars, stageSample, visibilityAt,
+  CAR_LENGTH, CAR_WIDTH
+} from './field.js';
+import { loadRaceControl } from './raceControl.js';
 import './styles.css';
 
 const TEAM_COLORS = {
@@ -21,7 +27,7 @@ const TEAM_COLORS = {
 //   Math.PI / 2  = 90 degrees (facing X)
 //   Math.PI      = 180 degrees (facing positive Z)
 //   -Math.PI / 2 = -90 degrees
-const GLB_ROTATION_OFFSET = Math.PI / 4; // Configured to Math.PI / 4 (45° counter-clockwise) to point perfectly straight forward
+const GLB_ROTATION_OFFSET = (-3 * Math.PI) / 4; // The model is authored at 45° to its axes, facing backwards
 
 const state = {
   playing: true,
@@ -40,11 +46,9 @@ const state = {
   previousRanks: new Map(),
   broadcastFocus: null,
   lastBroadcastSwitchMs: 0,
-  // Track when each driver last moved significantly
-  driverLastMovedAt: new Map(),
-  driverLastPos: new Map(),
   // DRS zones: array of {start, end} as fraction [0,1] of track progress
   drsZones: [],
+  drsMeshes: [],
   // Audio
   audioCtx: null,
   engineNodes: new Map(), // driverCode -> { osc, gain }
@@ -60,8 +64,27 @@ const state = {
   startGridLightMeshes: [],
   tvTowers: [],
   lastTowerSwitchTime: 0,
-  activeTowerIndex: 0
+  activeTowerIndex: 0,
+  loadingRace: false,
+  cardTops: null, // Last layout of the timing cards, for animating position changes
+  lanes: createLaneSolver(),
+  lastLayoutMs: 0,
+  snapLayout: true, // Place cars directly on the next frame instead of easing (after a seek)
+  raceControl: null,
+  flag: null, // Current entry from raceControl.at()
+  flagOverlays: null,
+  startGrid: null,
+  raining: false,
+  lapCount: 0,
+  // Drag-to-spin offset applied on top of whichever chase camera is active
+  orbit: { yaw: 0, pitch: 0 },
+  rig: { position: new THREE.Vector3(), target: new THREE.Vector3() }
 };
+
+/** Height of the road surface that cars and flag overlays sit on. */
+const ROAD_Y = 0.5;
+const CAMERA_MODES = ['free', 'follow', 'broadcast', 'tv-towers'];
+const FREE_CAMERA_HOME = new THREE.Vector3(0, 850, 1150);
 
 const canvas = document.querySelector('#scene');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
@@ -76,14 +99,14 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color('#0a1510');
 scene.fog = new THREE.FogExp2('#0a1510', 0.00055);
 
-const camera = new THREE.PerspectiveCamera(44, 1, 1, 5000);
-camera.position.set(0, 850, 1150);
+const camera = new THREE.PerspectiveCamera(44, 1, 2, 5000);
+camera.position.copy(FREE_CAMERA_HOME);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.maxPolarAngle = Math.PI * 0.48;
-controls.minDistance = 420;
+controls.minDistance = 25;
 controls.maxDistance = 1900;
 controls.target.set(0, 0, 0);
 
@@ -141,6 +164,14 @@ const dataStatus = document.querySelector('#dataStatus');
 const driverCards = document.querySelector('#driverCards');
 const zoomSlider = document.querySelector('#zoomSlider');
 const muteButton = document.querySelector('#muteButton');
+const nextIncidentButton = document.querySelector('#nextIncident');
+const flagBand = document.querySelector('#flagBand');
+const flagBanner = document.querySelector('#flagBanner');
+const flagLabel = document.querySelector('#flagLabel');
+const flagDetail = document.querySelector('#flagDetail');
+const flagSkip = document.querySelector('#flagSkip');
+const raceLog = document.querySelector('#raceLog');
+const weatherWidget = document.querySelector('#weatherWidget');
 
 // New Premium DOM refs
 const miniMapCanvas = document.querySelector('#miniMapCanvas');
@@ -158,26 +189,80 @@ dataStatus.textContent = 'booting';
 playPauseButton.innerHTML = iconToSvg(Pause);
 resetButton.innerHTML = iconToSvg(RotateCcw);
 muteButton.innerHTML = iconToSvg(VolumeX);
+nextIncidentButton.innerHTML = iconToSvg(SkipForward);
 
-playPauseButton.addEventListener('click', () => {
-  state.playing = !state.playing;
-  playPauseButton.innerHTML = iconToSvg(state.playing ? Pause : Play);
-});
+function setPlaying(playing) {
+  // Pressing play at the end starts the race again.
+  if (playing && state.race && state.elapsed >= state.duration) return restart();
+  state.playing = playing;
+  playPauseButton.innerHTML = iconToSvg(playing ? Pause : Play);
+}
 
-resetButton.addEventListener('click', () => {
+function restart() {
   state.elapsed = 0;
+  state.snapLayout = true;
   state.playing = true;
   playPauseButton.innerHTML = iconToSvg(Pause);
+  startCountdown();
+}
 
-  // Trigger red lights countdown sequence
+function startCountdown() {
   state.lightsCountdownActive = true;
   state.lightsCountdownStartMs = performance.now();
-  // Turn off all start lights initially
-  state.startGridLightMeshes.forEach(mesh => {
-    if (mesh.material) {
-      mesh.material.emissiveIntensity = 0.0;
-    }
-  });
+  setStartLights(0);
+}
+
+function seek(t) {
+  state.elapsed = THREE.MathUtils.clamp(t, 0, state.duration);
+  state.lightsCountdownActive = false;
+  state.snapLayout = true;
+  setStartLights(0);
+}
+
+function nextIncident() {
+  const next = state.raceControl?.incidents.find((t) => t - INCIDENT_LEAD_S > state.elapsed + 1);
+  if (next != null) seek(next - INCIDENT_LEAD_S);
+}
+
+function setCameraMode(mode) {
+  if (mode !== 'free' && state.cameraMode === 'free') {
+    // Pick the chase camera up from wherever the free camera was, so the view glides over.
+    state.rig.position.copy(camera.position);
+    state.rig.target.copy(controls.target);
+  }
+  state.cameraMode = mode;
+  cameraModeSelect.value = mode;
+  state.orbit.yaw = 0;
+  state.orbit.pitch = 0;
+  controls.enabled = mode === 'free';
+}
+
+function resetView() {
+  state.orbit.yaw = 0;
+  state.orbit.pitch = 0;
+  setZoom(1);
+  if (state.cameraMode === 'free') {
+    controls.target.set(0, 0, 0);
+    camera.position.copy(FREE_CAMERA_HOME);
+    controls.update();
+  }
+}
+
+function setZoom(scale) {
+  state.zoomScale = THREE.MathUtils.clamp(scale, Number(zoomSlider.min), Number(zoomSlider.max));
+  zoomSlider.value = state.zoomScale.toFixed(2);
+}
+
+playPauseButton.addEventListener('click', () => setPlaying(!state.playing));
+resetButton.addEventListener('click', restart);
+nextIncidentButton.addEventListener('click', nextIncident);
+flagSkip.addEventListener('click', () => {
+  const restart = nextRestart(state.race, state.elapsed);
+  if (restart != null) seek(restart - 3);
+});
+raceLog.addEventListener('click', (event) => {
+  const entry = event.target.closest('[data-t]');
+  if (entry) seek(Number(entry.dataset.t) - 3);
 });
 
 muteButton.addEventListener('click', () => {
@@ -189,8 +274,7 @@ muteButton.addEventListener('click', () => {
 });
 
 scrubber.addEventListener('input', () => {
-  state.elapsed = (Number(scrubber.value) / 1000) * state.duration;
-  state.lightsCountdownActive = false; // cancel countdown when scrubbing
+  seek((Number(scrubber.value) / 1000) * state.duration);
 });
 
 speedSelect.addEventListener('change', () => {
@@ -204,8 +288,7 @@ raceSelect.addEventListener('change', async () => {
 });
 
 cameraModeSelect.addEventListener('change', () => {
-  state.cameraMode = cameraModeSelect.value;
-  controls.enabled = state.cameraMode === 'free';
+  setCameraMode(cameraModeSelect.value);
 });
 
 followDriverSelect.addEventListener('change', () => {
@@ -241,6 +324,57 @@ controls.addEventListener('change', () => {
       zoomSlider.value = currentScale.toFixed(2);
     }
   }
+});
+
+// Chase cameras: drag to spin around the car, scroll to zoom, double-click to reset.
+// The free camera gets the same gestures from OrbitControls.
+const drag = { id: null, x: 0, y: 0 };
+canvas.addEventListener('pointerdown', (event) => {
+  if (state.cameraMode === 'free' || drag.id !== null) return;
+  Object.assign(drag, { id: event.pointerId, x: event.clientX, y: event.clientY });
+  canvas.setPointerCapture(event.pointerId);
+});
+canvas.addEventListener('pointermove', (event) => {
+  if (event.pointerId !== drag.id) return;
+  state.orbit.yaw -= (event.clientX - drag.x) * 0.006;
+  state.orbit.pitch = THREE.MathUtils.clamp(state.orbit.pitch + (event.clientY - drag.y) * 0.004, -1.4, 1.4);
+  Object.assign(drag, { x: event.clientX, y: event.clientY });
+});
+for (const type of ['pointerup', 'pointercancel']) {
+  canvas.addEventListener(type, (event) => { if (event.pointerId === drag.id) drag.id = null; });
+}
+canvas.addEventListener('wheel', (event) => {
+  if (state.cameraMode === 'free') return;
+  event.preventDefault();
+  setZoom(state.zoomScale * Math.exp(event.deltaY * 0.001));
+}, { passive: false });
+canvas.addEventListener('dblclick', resetView);
+
+document.addEventListener('keydown', (event) => {
+  if (event.metaKey || event.ctrlKey || event.altKey || !state.race) return;
+  const tag = event.target.tagName;
+  // Leave arrows and typing to whichever menu or slider has focus.
+  if (tag === 'SELECT' || (tag === 'INPUT' && event.key.startsWith('Arrow'))) return;
+  const speeds = [...speedSelect.options].map((o) => o.value);
+  const shiftSpeed = (step) => {
+    const i = THREE.MathUtils.clamp(speeds.indexOf(speedSelect.value) + step, 0, speeds.length - 1);
+    speedSelect.value = speeds[i];
+    state.speed = Number(speeds[i]);
+  };
+  const actions = {
+    ' ': () => setPlaying(!state.playing),
+    ArrowLeft: () => seek(state.elapsed - (event.shiftKey ? 60 : 10)),
+    ArrowRight: () => seek(state.elapsed + (event.shiftKey ? 60 : 10)),
+    ArrowUp: () => shiftSpeed(1),
+    ArrowDown: () => shiftSpeed(-1),
+    n: nextIncident,
+    c: () => setCameraMode(CAMERA_MODES[(CAMERA_MODES.indexOf(state.cameraMode) + 1) % CAMERA_MODES.length]),
+    r: resetView
+  };
+  const action = actions[event.key.length === 1 ? event.key.toLowerCase() : event.key];
+  if (!action) return;
+  event.preventDefault(); // also stops Space from pressing a focused button twice
+  action();
 });
 
 window.addEventListener('resize', resize);
@@ -300,9 +434,9 @@ function buildCarWrapper(glbModel) {
   const size = new THREE.Vector3();
   box.getSize(size);
 
-  // Normalize scale to length of 11.5 units (the perfect size for the circuit track width)
+  // The model sits at 45°, so an 8.5 unit bounding box makes a car CAR_LENGTH long
   const maxDim = Math.max(size.x, size.y, size.z);
-  const scaleFactor = 11.5 / maxDim;
+  const scaleFactor = 8.5 / maxDim;
   car.scale.setScalar(scaleFactor);
 
   // Re-compute centered box after scaling
@@ -328,34 +462,63 @@ async function initializeRaces() {
   }
 
   state.raceOptions = await loadRaceOptions();
-  raceSelect.innerHTML = state.raceOptions.map((option) => {
-    return `<option value="${option.id}">${option.label}</option>`;
-  }).join('');
+  const seasons = new Map();
+  state.raceOptions.forEach((option) => {
+    const season = option.sample ? 'Demo' : String(option.year ?? option.id.match(/^\d{4}/)?.[0] ?? 'Other');
+    if (!seasons.has(season)) seasons.set(season, []);
+    seasons.get(season).push(option);
+  });
+  raceSelect.innerHTML = [...seasons]
+    .sort(([a], [b]) => (a === 'Demo' ? -1 : b === 'Demo' ? 1 : b.localeCompare(a)))
+    .map(([season, options]) => `<optgroup label="${season}">${options.map((option) => (
+      `<option value="${option.id}">${option.label.replace(/^\d{4} /, '')}</option>`
+    )).join('')}</optgroup>`)
+    .join('');
 
   const requestedData = new URLSearchParams(window.location.search).get('data');
-  const initialRace = requestedData
-    ? state.raceOptions.find((option) => option.url === requestedData) ?? state.raceOptions[0]
-    : state.raceOptions[0];
+  const initialRace = state.raceOptions.find((option) => (
+    requestedData ? option.url === requestedData : option.id === '2024-12-british'
+  )) ?? state.raceOptions.find((option) => !option.sample) ?? state.raceOptions[0];
 
   raceSelect.value = initialRace.id;
   await selectRace(initialRace);
 }
 
 async function selectRace(option) {
+  if (state.loadingRace) return;
+  state.loadingRace = true;
   document.documentElement.dataset.appPhase = 'loading-race';
   dataStatus.textContent = 'loading…';
   dataStatus.dataset.kind = 'loading';
-  const race = await loadRace(option);
+  raceSelect.disabled = true;
+  try {
+    state.race = null; // free the old race before loading the next
+    const [race, raceControl] = await Promise.all([
+      loadRace(option),
+      option.sample ? null : loadRaceControl(option.id)
+    ]);
+    startRace(race, race.source === 'fastf1-cache' ? raceControl : null);
+  } catch (error) {
+    console.error('Race load failed:', error);
+    startRace(await loadRace({ sample: 'silverstone' }), null);
+    dataStatus.textContent = 'load failed — demo';
+    dataStatus.dataset.kind = 'warn';
+  } finally {
+    state.loadingRace = false;
+    raceSelect.disabled = false;
+  }
+}
 
+function startRace(race, raceControl) {
   document.documentElement.dataset.appPhase = 'race-loaded';
-  state.race = race;
   state.elapsed = 0;
+  state.snapLayout = true;
+  state.lanes.reset();
   state.previousRanks.clear();
+  state.lastPositions = [];
+  state.cardTops = null;
   state.broadcastFocus = null;
   state.lastBroadcastSwitchMs = 0;
-  state.duration = race.drivers.reduce((duration, driver) => {
-    return driver.samples.reduce((driverDuration, sample) => Math.max(driverDuration, sample.t), duration);
-  }, 0);
   document.querySelector('h1').textContent = `${race.event.year} ${race.event.name}`;
   if (race.source === 'fastf1-cache') {
     dataStatus.textContent = 'FastF1 data';
@@ -367,31 +530,30 @@ async function selectRace(option) {
     dataStatus.textContent = 'demo data';
     dataStatus.dataset.kind = 'demo';
   }
+
   state.trackMetrics = buildTrackMetrics(race.track.centerline);
+  state.raceControl = raceControl;
+  planLifecycles(race, raceControl?.results);
+  state.startGrid = planStartGrid(race, raceControl?.grid, state.trackMetrics);
+  // Run on a little past the last finisher so they roll out of view rather than freeze on the line.
+  state.duration = Math.max(...race.drivers.map((driver) => driver.samples.at(-1).t)) + 8;
+  state.lapCount = Math.max(...race.drivers.map((driver) => driver.samples.at(-1).lap));
+
   buildDrsZones(race.track.centerline);
   buildTrack(race.track);
+  buildFlagOverlays(race.track);
   buildFoliage(race.track.centerline);
   document.documentElement.dataset.appPhase = 'track-built';
   buildCars(race.drivers);
   document.documentElement.dataset.appPhase = 'cars-built';
   buildDriverCards(race.drivers);
   buildFollowDriverOptions(race.drivers);
-  buildWeatherWidget(race);
-  state.driverLastMovedAt.clear();
-  state.driverLastPos.clear();
-  const nowMs = performance.now();
-  race.drivers.forEach((d) => {
-    state.driverLastMovedAt.set(d.code, nowMs);
-    state.driverLastPos.set(d.code, { x: 0, y: 0 });
-  });
-
-  // Setup cinematic TV camera towers
+  buildFlagTimeline();
   setupTvTowers(race.track.centerline);
 
-  // Trigger F1 red lights countdown sequence
-  state.lightsCountdownActive = true;
-  state.lightsCountdownStartMs = performance.now();
-
+  state.race = race;
+  setPlaying(true);
+  startCountdown();
   document.documentElement.dataset.appPhase = 'ready';
 }
 
@@ -462,7 +624,7 @@ async function loadRace(option) {
       } else {
         json = await response.json();
       }
-      return { ...json, source: 'fastf1-cache' };
+      return expandRace({ ...json, source: 'fastf1-cache' });
     }
     // File exists on server but returned an error
     if (response.status !== 404) {
@@ -511,8 +673,9 @@ function generateSampleRace(track, sampleId = 'silverstone') {
     endurance: { year: 2020, name: 'Silverstone Long Run Simulation', circuit: 'Silverstone', laps: 7, spread: 1.42 }
   }[sampleId] ?? { year: 2021, name: 'British Grand Prix', circuit: 'Silverstone', laps: 5, spread: 1.15 };
 
+  const { cumulative, totalLength } = buildTrackMetrics(centerline);
   const drivers = Object.keys(TEAM_COLORS).map((code, driverIndex) => {
-    const offset = (driverIndex - 3.5) * 4.8;
+    const offset = (driverIndex - 3.5) * 0.7;
     const phase = driverIndex * 0.037;
     const samples = [];
     const laps = sampleConfig.laps;
@@ -526,7 +689,7 @@ function generateSampleRace(track, sampleId = 'silverstone') {
       const base = centerline[index];
       const tangent = new THREE.Vector2(next[0] - prev[0], next[1] - prev[1]).normalize();
       const normal = new THREE.Vector2(-tangent.y, tangent.x);
-      const raceJitter = Math.sin(i * 0.035 + driverIndex) * 2.4;
+      const raceJitter = Math.sin(i * 0.035 + driverIndex) * 0.9;
       const cornering = Math.abs(Math.sin((index / points) * Math.PI * 8 + phase));
       const speed = 315 - cornering * 120 + Math.sin(i * 0.019 + driverIndex) * 8;
 
@@ -535,6 +698,8 @@ function generateSampleRace(track, sampleId = 'silverstone') {
         lap: Math.floor(i / points) + 1,
         x: base[0] + normal.x * (offset + raceJitter),
         y: base[1] + normal.y * (offset + raceJitter),
+        s: Math.floor(i / points) * totalLength + cumulative[index],
+        d: offset + raceJitter,
         speed: Math.max(72, speed),
         throttle: Math.max(0, Math.min(1, 1 - cornering * 0.75)),
         brake: Math.max(0, Math.min(1, cornering * 1.2 - 0.25))
@@ -567,6 +732,7 @@ function average(values) {
 
 function buildTrack(track) {
   trackGroup.clear();
+  state.drsMeshes = [];
   const dense = densify(track.centerline, 4);
   const trackWidth = track.width * 2.4;
   const kerbWidth = trackWidth + 6;
@@ -639,17 +805,13 @@ function buildTrack(track) {
 
   // ─── 3D Start/Finish Gantry Arch & F1 Lights ───
   if (track.centerline && track.centerline.length > 1) {
-    const startPt = track.centerline[0];
-    const startNext = track.centerline[1];
-    const startTangent = new THREE.Vector2(startNext[0] - startPt[0], startNext[1] - startPt[1]).normalize();
-    const startNormal = new THREE.Vector2(-startTangent.y, startTangent.x);
-
+    // The start lights hang over the front of the grid, which at some circuits (Silverstone,
+    // Spielberg) is well past the timing line where the centerline begins.
+    const front = pointAt(state.trackMetrics, state.startGrid?.frontS ?? 0, 0);
     const gantryGroup = new THREE.Group();
-    gantryGroup.position.set(startPt[0], 0, startPt[1]);
-    
-    // Rotate gantry to be perpendicular to the track direction
-    const angle = Math.atan2(startTangent.x, startTangent.y);
-    gantryGroup.rotation.y = angle;
+    gantryGroup.position.set(front.x, 0, front.y);
+    // Face the lights back down the grid
+    gantryGroup.rotation.y = Math.atan2(-front.tx, -front.ty);
 
     const gantryHeight = 35;
     const gantrySpan = trackWidth * 1.8;
@@ -705,6 +867,196 @@ function buildTrack(track) {
 
     trackGroup.add(gantryGroup);
   }
+
+  buildGridMarkings();
+}
+
+/** A flat strip of road between two distances along the track, from lateral offset d0 to d1. */
+function buildStripGeometry(s0, s1, d0, d1) {
+  const steps = Math.max(1, Math.ceil((s1 - s0) / 3));
+  const vertices = [];
+  const indices = [];
+  for (let i = 0; i <= steps; i += 1) {
+    const s = s0 + ((s1 - s0) * i) / steps;
+    const left = pointAt(state.trackMetrics, s, Math.max(d0, d1));
+    const right = pointAt(state.trackMetrics, s, Math.min(d0, d1));
+    vertices.push(left.x, 0, left.y, right.x, 0, right.y);
+    if (i) indices.push(i * 2 - 2, i * 2, i * 2 - 1, i * 2, i * 2 + 1, i * 2 - 1);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  geometry.setIndex(indices);
+  return geometry;
+}
+
+/** Paint a bracket on the road for every grid slot. */
+function buildGridMarkings() {
+  if (!state.startGrid) return;
+  const paint = new THREE.MeshBasicMaterial({
+    color: '#dfe6e0', transparent: true, opacity: 0.8, depthWrite: false, side: THREE.DoubleSide
+  });
+  const half = CAR_WIDTH / 2 + 0.35;
+  state.startGrid.slots.forEach(({ s, d }) => {
+    const nose = s + CAR_LENGTH / 2 + 0.4;
+    [
+      [nose, nose + 0.35, d - half, d + half],
+      [nose - 2.2, nose, d - half, d - half + 0.3],
+      [nose - 2.2, nose, d + half - 0.3, d + half]
+    ].forEach((edges) => {
+      const mark = new THREE.Mesh(buildStripGeometry(...edges), paint);
+      mark.position.y = ROAD_Y + 0.12;
+      mark.renderOrder = 1;
+      trackGroup.add(mark);
+    });
+  });
+}
+
+// ─── Flags ────────────────────────────────────────────────────────────────────
+
+const INCIDENT_LEAD_S = 6; // land this far before an incident when jumping to it
+const FLAG_MIN_MS = 1400; // keep brief flags readable at high playback speeds
+const FLAG_COLORS = { red: '#ff2525', sc: '#ffb000', vsc: '#ffb000', double: '#ffd500', yellow: '#ffd500' };
+
+function buildFlagOverlays(track) {
+  const half = track.width * 1.2;
+  const make = (s0, s1, color, opacity) => {
+    const group = new THREE.Group();
+    const add = (d0, d1, alpha) => {
+      const mesh = new THREE.Mesh(
+        buildStripGeometry(s0, s1, d0, d1),
+        new THREE.MeshBasicMaterial({
+          color, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, toneMapped: false, fog: false
+        })
+      );
+      mesh.position.y = ROAD_Y + 0.35;
+      mesh.renderOrder = 2;
+      mesh.userData.alpha = alpha;
+      group.add(mesh);
+    };
+    add(-half, half, opacity);
+    add(half, half + 3, 0.95); // kerbs light up solid so the flag reads from across the circuit
+    add(-half - 3, -half, 0.95);
+    group.visible = false;
+    group.userData = { level: 0, sinceMs: -Infinity };
+    trackGroup.add(group);
+    return group;
+  };
+  const length = state.trackMetrics.totalLength;
+  state.flagOverlays = {
+    red: make(0, length, FLAG_COLORS.red, 0.6),
+    caution: make(0, length, FLAG_COLORS.sc, 0.28),
+    // One overlay per stretch of road, shared by every yellow shown there.
+    yellows: new Map()
+  };
+  state.raceControl?.yellows.forEach((yellow) => {
+    const key = `${yellow.s0}:${yellow.s1}`;
+    if (!state.flagOverlays.yellows.has(key)) {
+      state.flagOverlays.yellows.set(key, make(yellow.s0, yellow.s1, FLAG_COLORS.yellow, 0.65));
+    }
+    yellow.key = key;
+  });
+}
+
+function fadeOverlay(overlay, on, nowMs, pulse) {
+  const info = overlay.userData;
+  if (on && info.level === 0) info.sinceMs = nowMs;
+  const show = on || nowMs - info.sinceMs < FLAG_MIN_MS;
+  info.level = THREE.MathUtils.lerp(info.level, show ? 1 : 0, 0.18);
+  if (!show && info.level < 0.02) info.level = 0;
+  overlay.visible = info.level > 0;
+  if (overlay.visible) {
+    overlay.children.forEach((mesh) => { mesh.material.opacity = mesh.userData.alpha * info.level * pulse; });
+  }
+}
+
+const flagBannerState = { key: '', sinceMs: 0 };
+
+function updateFlags(nowMs) {
+  const control = state.raceControl;
+  state.flag = control?.at(state.elapsed) ?? null;
+  const { flag = null, active = [], sectors = [], label = '' } = state.flag ?? {};
+
+  const overlays = state.flagOverlays;
+  const wave = 0.8 + 0.2 * Math.sin(nowMs * 0.006);
+  fadeOverlay(overlays.red, flag === 'red', nowMs, wave);
+  fadeOverlay(overlays.caution, flag === 'sc' || flag === 'vsc', nowMs, 1);
+  const lit = new Set(active.map((yellow) => yellow.key));
+  overlays.yellows.forEach((overlay, key) => fadeOverlay(overlay, lit.has(key), nowMs, wave));
+  // DRS is never available under a full-course flag
+  const drsOff = flag === 'red' || flag === 'sc' || flag === 'vsc';
+  state.drsMeshes.forEach((mesh) => { mesh.visible = !drsOff; });
+
+  // The red flag clears long before the cars leave the pits again. Keep saying so until they do.
+  const running = state.lastPositions.filter((p) => p.phase === 'racing' || p.phase === 'stopped');
+  const waiting = !flag && running.length > 0
+    && running.filter((p) => p.phase === 'stopped').length > running.length * 0.6;
+  const shown = waiting ? 'red' : flag;
+  const canSkip = shown === 'red' && nextRestart(state.race, state.elapsed) != null;
+  const key = shown ? `${shown}|${label}|${sectors.join()}|${canSkip}` : '';
+  if (key !== flagBannerState.key && (key || nowMs - flagBannerState.sinceMs > FLAG_MIN_MS)) {
+    flagBannerState.key = key;
+    flagBannerState.sinceMs = nowMs;
+    flagBanner.classList.toggle('hidden', !shown);
+    if (shown) {
+      flagBanner.dataset.flag = shown;
+      flagLabel.textContent = waiting ? 'Waiting for restart' : label;
+      const where = sectors.length ? `Sector${sectors.length > 1 ? 's' : ''} ${sectors.join(', ')}` : '';
+      flagDetail.textContent = control?.estimated ? 'Estimated from car telemetry' : where;
+      flagDetail.hidden = !flagDetail.textContent;
+      flagSkip.hidden = !canSkip;
+    }
+  }
+
+  const index = control?.messageIndex(state.elapsed) ?? -1;
+  if (raceLog.dataset.index !== String(index)) {
+    raceLog.dataset.index = String(index);
+    renderRaceLog(index);
+  }
+  updateWeather();
+}
+
+function renderRaceLog(index) {
+  const recent = state.raceControl?.messages.slice(Math.max(0, index - 2), index + 1).reverse() ?? [];
+  raceLog.replaceChildren(...recent.map(([t, kind, text]) => {
+    const entry = document.createElement('button');
+    entry.type = 'button';
+    entry.dataset.t = t;
+    entry.dataset.kind = kind;
+    entry.title = 'Jump to this moment';
+    const time = document.createElement('time');
+    time.textContent = formatTime(t).replace(/\.\d$/, '');
+    entry.append(time, sentenceCase(text));
+    return entry;
+  }));
+  raceLog.classList.toggle('hidden', !recent.length);
+}
+
+/** Race control shouts. Keep driver codes, acronyms and numbers, and lower the rest. */
+function sentenceCase(text) {
+  const keep = /^(\([A-Z]{3}\),?|DRS|FIA|VSC|SC|F1|[A-Z]*\d\S*)$/;
+  const words = text.split(' ').map((word) => (keep.test(word) ? word : word.toLowerCase()));
+  const line = words.join(' ');
+  return line.charAt(0).toUpperCase() + line.slice(1);
+}
+
+/** Colour strip under the scrubber showing where the flags are in the race. */
+function buildFlagTimeline() {
+  const control = state.raceControl;
+  const bands = control ? [
+    ...control.yellows.map((y) => ({ t0: y.t0, t1: y.t1, flag: 'yellow' })),
+    ...control.phases.map((p) => ({ t0: p.t0, t1: Math.min(p.t1, state.duration), flag: p.flag }))
+  ] : [];
+  flagBand.replaceChildren(...bands.map(({ t0, t1, flag }) => {
+    const band = document.createElement('i');
+    band.dataset.flag = flag;
+    band.style.left = `${(t0 / state.duration) * 100}%`;
+    band.style.width = `${((t1 - t0) / state.duration) * 100}%`;
+    return band;
+  }));
+  nextIncidentButton.disabled = !control?.incidents.length;
+  raceLog.dataset.index = '';
+  flagBannerState.key = '';
+  flagBanner.classList.add('hidden');
 }
 
 function densify(points, subdivisions) {
@@ -765,9 +1117,11 @@ function renderDrsZoneSegment(points, trackWidth) {
       roughness: 0.8
     })
   );
-  zoneMesh.position.y = 0.51;
+  zoneMesh.position.y = ROAD_Y + 0.2;
+  zoneMesh.material.depthWrite = false;
   zoneMesh.receiveShadow = true;
   trackGroup.add(zoneMesh);
+  state.drsMeshes.push(zoneMesh);
 
   // Two glowing neon borders
   // Left border line
@@ -782,8 +1136,10 @@ function renderDrsZoneSegment(points, trackWidth) {
       opacity: 0.85
     })
   );
-  leftBorder.position.y = 0.53;
+  leftBorder.position.y = ROAD_Y + 0.25;
+  leftBorder.material.depthWrite = false;
   trackGroup.add(leftBorder);
+  state.drsMeshes.push(leftBorder);
 
   // Right border line
   const rightBorderGeom = buildBorderRibbonGeometry(points, -trackWidth / 2, 0.6);
@@ -797,8 +1153,10 @@ function renderDrsZoneSegment(points, trackWidth) {
       opacity: 0.85
     })
   );
-  rightBorder.position.y = 0.53;
+  rightBorder.position.y = ROAD_Y + 0.25;
+  rightBorder.material.depthWrite = false;
   trackGroup.add(rightBorder);
+  state.drsMeshes.push(rightBorder);
 }
 
 function buildBorderRibbonGeometry(points, offset, stripeWidth) {
@@ -970,9 +1328,15 @@ function buildDrsZones(centerline) {
   state.drsZones = zones.slice(0, 2).map(z => ({ startFrac: z.start, endFrac: z.end }));
 }
 
+function isDrsActive(sample) {
+  if (['red', 'sc', 'vsc'].includes(state.flag?.flag)) return false;
+  return sample.speed > 200 && isInDrsZone(sample.s);
+}
+
 function isInDrsZone(trackProgress) {
   if (!state.trackMetrics) return false;
-  const frac = (trackProgress % state.trackMetrics.totalLength) / state.trackMetrics.totalLength;
+  const { totalLength } = state.trackMetrics;
+  const frac = (((trackProgress % totalLength) + totalLength) % totalLength) / totalLength;
   return state.drsZones.some(z => {
     if (z.startFrac <= z.endFrac) return frac >= z.startFrac && frac <= z.endFrac;
     return frac >= z.startFrac || frac <= z.endFrac; // wraps around lap
@@ -980,13 +1344,6 @@ function isInDrsZone(trackProgress) {
 }
 
 // ─── Weather Widget ────────────────────────────────────────────────────────────
-
-const WEATHER_CONDITIONS = [
-  { icon: '☀️', label: 'Clear', trackTemp: '38°C', airTemp: '22°C', humidity: '42%', wind: '8 km/h NW' },
-  { icon: '⛅', label: 'Partly Cloudy', trackTemp: '32°C', airTemp: '19°C', humidity: '55%', wind: '12 km/h W' },
-  { icon: '🌧️', label: 'Light Rain', trackTemp: '18°C', airTemp: '14°C', humidity: '88%', wind: '22 km/h SW' },
-  { icon: '🌦️', label: 'Overcast', trackTemp: '25°C', airTemp: '17°C', humidity: '68%', wind: '15 km/h N' },
-];
 
 function buildRainSystem() {
   const rainGeo = new THREE.BufferGeometry();
@@ -1016,56 +1373,48 @@ function buildRainSystem() {
   return system;
 }
 
-function buildWeatherWidget(race) {
-  const weatherEl = document.getElementById('weatherWidget');
-  if (!weatherEl) return;
-  // Deterministic weather based on race name hash
-  const hash = (race?.event?.name ?? '').split('').reduce((acc, c) => acc + c.charCodeAt(0), 0);
-  const w = WEATHER_CONDITIONS[hash % WEATHER_CONDITIONS.length];
-  state.weather = w; // Store weather in state
+const COMPASS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+let weatherKey = null;
 
-  weatherEl.innerHTML = `
-    <div class="weather-main">
-      <span class="weather-icon">${w.icon}</span>
-      <span class="weather-label">${w.label}</span>
-    </div>
-    <div class="weather-details">
-      <span title="Track temperature">🛣️ ${w.trackTemp}</span>
-      <span title="Air temperature">🌡️ ${w.airTemp}</span>
-      <span title="Humidity">💧 ${w.humidity}</span>
-      <span title="Wind">🌬️ ${w.wind}</span>
-    </div>
-  `;
+function updateWeather() {
+  const w = state.raceControl?.weatherAt(state.elapsed) ?? null;
+  const key = w ? Object.values(w).join() : '';
+  if (key === weatherKey) return;
+  weatherKey = key;
+  weatherWidget.hidden = !w;
+  if (w) {
+    weatherWidget.innerHTML = `
+      <div class="weather-main">
+        <span class="weather-icon">${w.rain ? '🌧️' : '🌤️'}</span>
+        <span class="weather-label">${w.rain ? 'Rain' : 'Dry'}</span>
+      </div>
+      <div class="weather-details">
+        <span title="Track temperature">🛣️ ${w.track}°C</span>
+        <span title="Air temperature">🌡️ ${w.air}°C</span>
+        <span title="Humidity">💧 ${w.humidity}%</span>
+        <span title="Wind">🌬️ ${Math.round(w.wind * 3.6)} km/h ${COMPASS[Math.round(w.windDeg / 45) % 8]}</span>
+      </div>
+    `;
+  }
+  if (Boolean(w?.rain) !== state.raining) setRain(Boolean(w?.rain));
+}
 
-  // Apply visual rain effect, wet reflective ground, and gloomy lighting if it is raining
-  if (w.label === 'Light Rain') {
-    ground.material.roughness = 0.18; // wet gloss
-    ground.material.metalness = 0.22;
-    scene.fog.color.set('#070d0a');
-    scene.background.set('#070d0a');
-    sun.color.set('#b0c4de');
-    sun.intensity = 1.2;
-    fillLight.color.set('#466885');
-    fillLight.intensity = 0.8;
-
-    if (!state.rainSystem) {
-      state.rainSystem = buildRainSystem();
-    }
+/** Rain particles, wet reflective ground and gloomy lighting. */
+function setRain(raining) {
+  state.raining = raining;
+  ground.material.roughness = raining ? 0.18 : 0.95;
+  ground.material.metalness = raining ? 0.22 : 0.0;
+  scene.fog.color.set(raining ? '#070d0a' : '#0a1510');
+  scene.background.set(raining ? '#070d0a' : '#0a1510');
+  sun.color.set(raining ? '#b0c4de' : '#fff5e8');
+  sun.intensity = raining ? 1.2 : 3.8;
+  fillLight.color.set(raining ? '#466885' : '#c8e8ff');
+  fillLight.intensity = raining ? 0.8 : 0.6;
+  if (raining) {
+    state.rainSystem ??= buildRainSystem();
     scene.add(state.rainSystem);
-  } else {
-    // Reset to normal dry look
-    ground.material.roughness = 0.95;
-    ground.material.metalness = 0.0;
-    scene.fog.color.set('#0a1510');
-    scene.background.set('#0a1510');
-    sun.color.set('#fff5e8');
-    sun.intensity = 3.8;
-    fillLight.color.set('#c8e8ff');
-    fillLight.intensity = 0.6;
-
-    if (state.rainSystem) {
-      scene.remove(state.rainSystem);
-    }
+  } else if (state.rainSystem) {
+    scene.remove(state.rainSystem);
   }
 }
 
@@ -1429,6 +1778,13 @@ function buildCars(drivers) {
     car.add(brakeLightMesh);
     car.userData.brakeLight = brakeLightMesh;
 
+    car.userData.materials = [];
+    car.traverse((child) => {
+      if (child.isMesh) car.userData.materials.push(...[child.material].flat());
+    });
+    car.userData.baseOpacity = car.userData.materials.map((m) => [m.transparent, m.opacity]);
+    car.userData.opacity = 1;
+
     carGroup.add(car);
 
     // Trail line
@@ -1439,10 +1795,24 @@ function buildCars(drivers) {
       trailGeometry,
       new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.5, linewidth: 1 })
     );
+    trail.frustumCulled = false; // its points move but its bounding sphere does not
     carGroup.add(trail);
 
     state.cars.set(driver.code, car);
     state.trails.set(driver.code, { line: trail, positions: trailPositions });
+  });
+}
+
+function setCarOpacity(car, opacity) {
+  if (car.userData.opacity === opacity) return;
+  car.userData.opacity = opacity;
+  car.visible = opacity > 0;
+  car.userData.materials.forEach((material, i) => {
+    const [transparent, base] = car.userData.baseOpacity[i];
+    const needs = transparent || opacity < 1;
+    if (material.transparent !== needs) material.needsUpdate = true;
+    material.transparent = needs;
+    material.opacity = base * opacity;
   });
 }
 
@@ -1476,7 +1846,7 @@ function buildDriverCards(drivers) {
         <span class="drs-badge" title="DRS Active">DRS</span>
         <span class="brake-badge" title="Braking Active">BRK</span>
       </div>
-      <span class="driver-speed">0 km/h <span class="driver-gap">Leader</span></span>
+      <span class="driver-speed"><span class="driver-kmh">0 km/h</span><span class="driver-gap"></span></span>
       <div class="telemetry-meters">
         <div class="telemetry-meter throttle" title="Throttle">
           <div class="telemetry-fill throttle-fill" style="width: 0%;"></div>
@@ -1497,15 +1867,13 @@ function buildDriverCards(drivers) {
       card.addEventListener('click', () => {
         state.followDriver = driver.code;
         followDriverSelect.value = driver.code;
-        state.cameraMode = 'follow';
-        cameraModeSelect.value = 'follow';
-        controls.enabled = false;
+        setCameraMode('follow');
       });
 
       state.driverCardElements.set(driver.code, {
         card,
         rank: card.querySelector('.driver-rank'),
-        speed: card.querySelector('.driver-speed'),
+        speed: card.querySelector('.driver-kmh'),
         gap: card.querySelector('.driver-gap'),
         throttleFill: card.querySelector('.throttle-fill'),
         brakeFill: card.querySelector('.brake-fill'),
@@ -1526,41 +1894,32 @@ function buildFollowDriverOptions(drivers) {
 
 // ─── Animation loop ───────────────────────────────────────────────────────────
 
+const LIGHT_INTERVAL_S = 0.5;
+
+function setStartLights(count) {
+  state.startGridLightMeshes.forEach((mesh, i) => { mesh.material.emissiveIntensity = i < count ? 6 : 0; });
+}
+
 function frame(now = performance.now()) {
   const delta = Math.min(0.08, (now - state.lastFrame) / 1000);
   state.lastFrame = now;
 
   if (state.race) {
-    // Starting lights countdown sequence freeze
     if (state.lightsCountdownActive) {
-      if (state.playing) {
-        const countdownDelta = (now - state.lightsCountdownStartMs) / 1000;
-        const activeCount = Math.min(5, Math.floor(countdownDelta));
-        
-        if (countdownDelta < 6.2) {
-          state.startGridLightMeshes.forEach((mesh, idx) => {
-            if (mesh.material) {
-              mesh.material.emissiveIntensity = idx < activeCount ? 6.0 : 0.0;
-            }
-          });
-        } else {
-          // Lights Out! Turn off all light meshes
-          state.startGridLightMeshes.forEach((mesh) => {
-            if (mesh.material) {
-              mesh.material.emissiveIntensity = 0.0;
-            }
-          });
-          state.lightsCountdownActive = false;
-          state.elapsed = 0; // launch clean
-        }
+      // Hold the countdown while paused
+      if (!state.playing) state.lightsCountdownStartMs += delta * 1000;
+      const seconds = (now - state.lightsCountdownStartMs) / 1000;
+      if (seconds < 3) {
+        setStartLights(Math.min(5, Math.floor(seconds / LIGHT_INTERVAL_S)));
       } else {
-        // Drifting start time when paused so countdown does not advance
-        state.lightsCountdownStartMs += (now - state.lastFrame);
+        setStartLights(0); // lights out
+        state.lightsCountdownActive = false;
       }
     }
 
     if (state.playing && !state.lightsCountdownActive) {
-      state.elapsed = (state.elapsed + delta * state.speed) % state.duration;
+      state.elapsed = Math.min(state.duration, state.elapsed + delta * state.speed);
+      if (state.elapsed >= state.duration) setPlaying(false);
 
       // Animate rain particles (active only when playing and rain system exists)
       if (state.rainSystem && state.rainSystem.parent) {
@@ -1582,6 +1941,7 @@ function frame(now = performance.now()) {
         posAttr.needsUpdate = true;
       }
     }
+    updateFlags(now);
     updateRace();
     updateMiniMap();
   }
@@ -1594,139 +1954,97 @@ function frame(now = performance.now()) {
   requestAnimationFrame(frame);
 }
 
-// How many simulation seconds before we hide a stalled car
-const STALL_HIDE_SECONDS = 8;
-// Minimum speed (km/h) below which we consider the car stopped
-const STALL_SPEED_KMH = 5;
-// Collision avoidance: cars within this world-unit radius push apart
-const CAR_COLLISION_RADIUS = 8;
+/** Where a driver is at time t, including the grid slot before the start and roll-out at the end. */
+function driverSampleAt(driver, t) {
+  return stageSample(driver, lifeSampleAt(driver, t, state.trackMetrics), state.trackMetrics);
+}
 
-/**
- * Deterministically checks if a driver's car is currently stalled (DNF).
- * Returns true if the speed has been below STALL_SPEED_KMH for the last STALL_HIDE_SECONDS simulation seconds.
- */
-function checkIsStalled(driver, elapsed) {
-  if (!driver.samples || !driver.samples.length) return true;
-  
-  const lastSampleTime = driver.samples[driver.samples.length - 1].t;
+/** Usable half-width of the road for a car's centre. */
+function laneLimit() {
+  return state.race.track.width * 1.2 - CAR_WIDTH / 2;
+}
 
-  // If we are past this driver's last recorded telemetry sample by more than 3 seconds,
-  // AND their telemetry ended early (more than 10 seconds before the total race duration),
-  // they have DNF'd/retired.
-  if (elapsed > lastSampleTime + 3.0 && lastSampleTime < state.duration - 10) {
-    return true;
-  }
-
-  if (elapsed < STALL_HIDE_SECONDS) return false;
-
-  const currentSample = sampleAt(driver.samples, elapsed);
-  if (currentSample.speed >= STALL_SPEED_KMH) return false;
-
-  // Check past speed at elapsed - 8s and elapsed - 4s (midpoint)
-  const pastSample = sampleAt(driver.samples, elapsed - STALL_HIDE_SECONDS);
-  if (pastSample.speed >= STALL_SPEED_KMH) return false;
-
-  const midSample = sampleAt(driver.samples, elapsed - STALL_HIDE_SECONDS / 2);
-  if (midSample.speed >= STALL_SPEED_KMH) return false;
-
-  return true;
+/** Final on-screen position and heading for every visible car. */
+function layoutCars(positions, nowMs) {
+  const cars = positions.filter((p) => p.visibility > 0);
+  const dt = Math.min(0.05, Math.max(0, (nowMs - state.lastLayoutMs) / 1000));
+  const lanes = state.lanes.step(cars.map((p) => ({
+    code: p.driver.code,
+    s: p.sample.s,
+    d: p.sample.d,
+    fixed: p.phase === 'out' || (p.driver.start?.pitLane && p.sample.speed < 30)
+  })), {
+    dt,
+    rate: 3 + Math.min(8, state.speed), // ease faster when the race is played faster
+    snap: state.snapLayout,
+    lapLength: state.trackMetrics.totalLength,
+    limit: laneLimit()
+  });
+  state.lastLayoutMs = nowMs;
+  state.snapLayout = false;
+  return new Map([...lanes].map(([code, { s, d }]) => [code, pointAt(state.trackMetrics, s, d)]));
 }
 
 function updateRace() {
+  const nowMs = performance.now();
+  const lapLength = state.trackMetrics.totalLength;
   const positions = state.race.drivers.map((driver) => {
-    const sample = sampleAt(driver.samples, state.elapsed);
-    const isStalled = checkIsStalled(driver, state.elapsed);
+    const sample = driverSampleAt(driver, state.elapsed);
+    const phase = phaseAt(driver, state.elapsed);
+    const visibility = visibilityAt(driver, state.elapsed);
     return {
       driver,
       sample,
-      isStalled
+      phase,
+      visibility,
+      isGone: visibility === 0
     };
   });
-
   const posByCode = new Map(positions.map((p) => [p.driver.code, p]));
 
-  positions.sort((a, b) => progressScore(b.sample) - progressScore(a.sample));
+  rankCars(positions, lapLength, state.raceControl?.results);
   state.lastPositions = positions;
   leader.textContent = positions[0]?.driver.code ?? '--';
   const ranks = new Map(positions.map((item, index) => [item.driver.code, index + 1]));
-
-  const nowMs = performance.now();
-
-  // First pass: compute positions with collision separation (ignoring stalled/DNF cars)
-  const carWorldPos = new Map(); // code -> THREE.Vector3
-  state.race.drivers.forEach((driver) => {
-    const sample = posByCode.get(driver.code).sample;
-    carWorldPos.set(driver.code, new THREE.Vector3(sample.x, 0, sample.y));
-  });
-
-  // Iterative separation (3 passes) - active cars only
-  const driverCodes = state.race.drivers.map(d => d.code);
-  for (let pass = 0; pass < 3; pass++) {
-    for (let i = 0; i < driverCodes.length; i++) {
-      const piInfo = posByCode.get(driverCodes[i]);
-      if (piInfo.isStalled) continue; // Ignore stalled cars
-
-      for (let j = i + 1; j < driverCodes.length; j++) {
-        const pjInfo = posByCode.get(driverCodes[j]);
-        if (pjInfo.isStalled) continue; // Ignore stalled cars
-
-        const pi = carWorldPos.get(driverCodes[i]);
-        const pj = carWorldPos.get(driverCodes[j]);
-        const dx = pi.x - pj.x;
-        const dz = pi.z - pj.z;
-        const dist = Math.sqrt(dx * dx + dz * dz);
-        if (dist < CAR_COLLISION_RADIUS && dist > 0.01) {
-          const overlap = (CAR_COLLISION_RADIUS - dist) / 2;
-          const nx = dx / dist;
-          const nz = dz / dist;
-          pi.x += nx * overlap;
-          pi.z += nz * overlap;
-          pj.x -= nx * overlap;
-          pj.z -= nz * overlap;
-        }
-      }
-    }
-  }
+  const layout = layoutCars(positions, nowMs);
 
   // Calculate real-time intervals in seconds between drivers
-  const leaderScore = progressScore(positions[0]?.sample);
+  const metersPerUnit = state.race.track.metersPerUnit || 1;
   const gaps = new Map();
   positions.forEach((item, index) => {
-    if (index === 0) {
-      gaps.set(item.driver.code, 'Leader');
-    } else if (item.isStalled) {
-      gaps.set(item.driver.code, 'DNF');
-    } else {
-      const gapDist = leaderScore - progressScore(item.sample);
-      if (state.trackMetrics && gapDist > state.trackMetrics.totalLength) {
-        const lapsBehind = Math.floor(gapDist / state.trackMetrics.totalLength);
-        gaps.set(item.driver.code, `+${lapsBehind} Lap${lapsBehind > 1 ? 's' : ''}`);
-      } else {
-        const gapSeconds = gapDist / Math.max(15, item.sample.speed / 3.6);
-        gaps.set(item.driver.code, `+${gapSeconds.toFixed(1)}s`);
-      }
+    const { sample, phase } = item;
+    let text;
+    if (phase === 'out') text = 'OUT';
+    else if (phase === 'finished') text = 'FIN';
+    else if (phase === 'stopped') text = 'STOPPED';
+    else if (index === 0) text = 'Leader';
+    else {
+      const gap = Math.max(0, positions[0].sample.s - sample.s);
+      const laps = Math.floor(gap / lapLength);
+      text = laps
+        ? `+${laps} Lap${laps > 1 ? 's' : ''}`
+        : `+${((gap * metersPerUnit) / Math.max(15, sample.speed / 3.6)).toFixed(1)}s`;
     }
+    gaps.set(item.driver.code, text);
   });
 
   state.race.drivers.forEach((driver) => {
     const posInfo = posByCode.get(driver.code);
-    const sample = posInfo.sample;
-    const isStalled = posInfo.isStalled;
-    const ahead = sampleAt(driver.samples, state.elapsed + 0.45);
+    const { sample, phase, isGone } = posInfo;
     const car = state.cars.get(driver.code);
-    const pos = carWorldPos.get(driver.code);
+    const place = layout.get(driver.code);
 
-    car.visible = !isStalled;
+    setCarOpacity(car, posInfo.visibility);
     const trailData = state.trails.get(driver.code);
-    if (trailData) trailData.line.visible = !isStalled;
+    if (trailData) trailData.line.visible = !isGone && phase === 'racing';
 
     // --- DRS badge ---
-    const trackProgress = progressAlongTrack(sample.x, sample.y);
-    const drsActive = sample.speed > 200 && isInDrsZone(trackProgress);
+    const drsActive = isDrsActive(sample);
 
-    if (!isStalled) {
-      car.position.set(pos.x, 0, pos.z);
-      car.rotation.y = Math.atan2(ahead.x - sample.x, ahead.y - sample.y) + (state.carTemplate ? GLB_ROTATION_OFFSET : 0);
+    if (!isGone) {
+      car.position.set(place.x, ROAD_Y, place.y);
+      car.userData.heading = Math.atan2(place.tx, place.ty) + Math.PI;
+      car.rotation.y = car.userData.heading + (state.carTemplate ? GLB_ROTATION_OFFSET : 0);
 
       // --- DRS wing flap animation ---
       const targetDrs = drsActive ? 1.0 : 0.0;
@@ -1752,7 +2070,7 @@ function updateRace() {
           const flash = Math.sin(performance.now() * 0.04) > 0.0 ? 18.0 : 2.0;
           lightMat.emissiveIntensity = sample.brake * flash;
           lightMat.color.set('#ff0000');
-        } else if (state.weather && state.weather.label === 'Light Rain') {
+        } else if (state.raining) {
           const rainPulse = Math.sin(performance.now() * 0.01) > 0.0 ? 6.0 : 0.0;
           lightMat.emissiveIntensity = rainPulse;
           lightMat.color.set('#ff0000');
@@ -1791,9 +2109,8 @@ function updateRace() {
       if (cardEls.gap) {
         cardEls.gap.textContent = gapText;
         cardEls.gap.className = 'driver-gap'; // reset
-        if (gapText === 'Leader') {
-          cardEls.gap.classList.add('leader');
-        }
+        cardEls.gap.classList.toggle('leader', gapText === 'Leader');
+        cardEls.gap.classList.toggle('out', phase === 'out');
       }
       
       // Update custom dual telemetry meters
@@ -1812,13 +2129,14 @@ function updateRace() {
         cardEls.brakeEl.classList.toggle('active', sample.brake > 0.1);
       }
       
-      cardEls.card.classList.toggle('stalled', isStalled);
+      cardEls.card.classList.toggle('stalled', phase === 'out');
+      cardEls.card.classList.toggle('followed', state.cameraMode !== 'free' && driver.code === state.followDriver);
     }
 
     // --- Audio ---
-    updateCarAudio(driver.code, sample, isStalled);
+    updateCarAudio(driver.code, sample, isGone);
 
-    updateTrail(driver, sample, drsActive);
+    if (!isGone) updateTrail(driver, car.position, sample, drsActive);
   });
 
   // --- Update Cockpit HUD ---
@@ -1827,14 +2145,13 @@ function updateRace() {
     cockpitHud.classList.toggle('hidden', !showHud);
 
     if (showHud) {
-      const focusedItem = positions.find(p => p.driver.code === state.followDriver) ?? positions[0];
+      const focusedItem = focusedPosition();
       if (focusedItem) {
         const sample = focusedItem.sample;
         const driver = focusedItem.driver;
 
         // DRS Active check for followed car
-        const followTrackProgress = progressAlongTrack(sample.x, sample.y);
-        const followDrsActive = sample.speed > 200 && isInDrsZone(followTrackProgress);
+        const followDrsActive = isDrsActive(sample);
 
         hudSpeed.textContent = Math.round(sample.speed);
         
@@ -1897,10 +2214,31 @@ function updateRace() {
   }
 
   scrubber.value = String((state.elapsed / state.duration) * 1000);
-  const active = sampleAt(state.race.drivers[0].samples, state.elapsed);
-  clock.textContent = `Lap ${active.lap} · ${formatTime(state.elapsed)}`;
+  const lap = positions[0]?.sample.lap ?? 1;
+  clock.textContent = `Lap ${lap}/${state.lapCount} · ${formatTime(state.elapsed)}`;
   updateBroadcastFocus(positions, ranks);
+  animateCardMoves(ranks);
   state.previousRanks = ranks;
+}
+
+/** Slide timing cards to their new place when the order changes. */
+function animateCardMoves(ranks) {
+  const changed = !state.cardTops || [...ranks].some(([code, rank]) => state.previousRanks.get(code) !== rank);
+  if (!changed) return;
+  const tops = new Map([...state.driverCardElements].map(([code, els]) => [code, els.card.offsetTop]));
+  if (state.cardTops) {
+    state.driverCardElements.forEach(({ card }, code) => {
+      const delta = (state.cardTops.get(code) ?? tops.get(code)) - tops.get(code);
+      if (Math.abs(delta) < 1) return;
+      card.style.transition = 'none';
+      card.style.transform = `translateY(${delta}px)`;
+      requestAnimationFrame(() => {
+        card.style.transition = 'transform .45s cubic-bezier(.2,.8,.2,1)';
+        card.style.transform = '';
+      });
+    });
+  }
+  state.cardTops = tops;
 }
 
 function getGearForSpeed(speed, throttle) {
@@ -1923,7 +2261,7 @@ function ensureAudioCtx() {
   return state.audioCtx;
 }
 
-function updateCarAudio(code, sample, isStalled) {
+function updateCarAudio(code, sample, isGone) {
   // Only create audio after first user interaction (browser policy) and if unmuted
   if (!state.audioStarted || state.audioMuted) {
     const eng = state.engineNodes.get(code);
@@ -1932,7 +2270,7 @@ function updateCarAudio(code, sample, isStalled) {
     if (brk) brk.gain.gain.setTargetAtTime(0, state.audioCtx ? state.audioCtx.currentTime : 0, 0.12);
     return;
   }
-  if (isStalled) {
+  if (isGone) {
     // Fade out
     const eng = state.engineNodes.get(code);
     if (eng) eng.gain.gain.setTargetAtTime(0, state.audioCtx.currentTime, 0.3);
@@ -1972,7 +2310,7 @@ function updateCarAudio(code, sample, isStalled) {
     if (!state.brakeNodes.has(code)) {
       const osc = ctx.createOscillator();
       osc.type = 'sine';
-      osc.frequency.value = 3200 + Math.random() * 800;
+      osc.frequency.value = 420 + Math.random() * 80;
       const gain = ctx.createGain();
       gain.gain.value = 0;
       osc.connect(gain);
@@ -2013,30 +2351,44 @@ document.addEventListener('keydown', startAudio, { once: false });
 
 // ─── Camera ───────────────────────────────────────────────────────────────────
 
+/** The followed car, or the leader once it has left the track. */
+function focusedPosition() {
+  const followed = state.lastPositions.find((item) => item.driver.code === state.followDriver);
+  if (followed && !followed.isGone) return followed;
+  return state.lastPositions.find((item) => !item.isGone) ?? followed ?? state.lastPositions[0];
+}
+
 function updateCamera() {
   controls.enabled = state.cameraMode === 'free';
   if (state.cameraMode === 'free' || !state.race || !state.lastPositions.length) return;
 
-  if (state.cameraMode === 'follow') {
-    const focused = state.lastPositions.find((item) => item.driver.code === state.followDriver) ?? state.lastPositions[0];
-    applyFollowCamera(focused);
-    return;
+  if (state.cameraMode === 'follow') applyFollowCamera(focusedPosition());
+  else if (state.cameraMode === 'tv-towers') applyTvTowersCamera(focusedPosition());
+  else {
+    const activePositions = state.lastPositions.filter((p) => !p.isGone);
+    const focused = activePositions.find((p) => p.driver.code === state.broadcastFocus?.driverCode)
+      ?? activePositions[0] ?? state.lastPositions[0];
+    applyBroadcastCamera(focused.sample, findClosestBattle(focused, activePositions)?.sample);
   }
+  applyRig();
+}
 
-  if (state.cameraMode === 'tv-towers') {
-    const focused = state.lastPositions.find((item) => item.driver.code === state.followDriver) ?? state.lastPositions[0];
-    applyTvTowersCamera(focused);
-    return;
-  }
+const rigOffset = new THREE.Vector3();
+const rigSpherical = new THREE.Spherical();
 
-  // Filter lastPositions to only active (non-stalled) drivers
-  const activePositions = state.lastPositions.filter(p => !p.isStalled);
-  const defaultFocus = activePositions[0] ?? state.lastPositions[0];
-
-  const focusedCode = state.broadcastFocus?.driverCode ?? defaultFocus.driver.code;
-  const focused = state.lastPositions.find((item) => item.driver.code === focusedCode) ?? defaultFocus;
-  const nearby = findClosestBattle(focused, activePositions);
-  applyBroadcastCamera(focused.sample, nearby?.sample);
+/** Put the camera on its rig, spun around the target by however far the user has dragged. */
+function applyRig() {
+  const { position, target } = state.rig;
+  rigSpherical.setFromVector3(rigOffset.subVectors(position, target));
+  rigSpherical.theta += state.orbit.yaw;
+  const phi = THREE.MathUtils.clamp(rigSpherical.phi - state.orbit.pitch, 0.06, Math.PI * 0.495);
+  // Do not bank up drag past the limits, or dragging back would feel stuck.
+  if (state.orbit.pitch) state.orbit.pitch = rigSpherical.phi - phi;
+  rigSpherical.phi = phi;
+  camera.position.setFromSpherical(rigSpherical).add(target);
+  camera.position.y = Math.max(camera.position.y, 2.5);
+  controls.target.copy(target); // so switching to the free camera keeps this view
+  camera.lookAt(target);
 }
 
 function applyTvTowersCamera(focused) {
@@ -2045,6 +2397,7 @@ function applyTvTowersCamera(focused) {
 
   const carPos = car.position;
   const now = performance.now();
+  const { rig } = state;
 
   // Find the closest TV tower
   let closestIdx = state.activeTowerIndex;
@@ -2070,35 +2423,27 @@ function applyTvTowersCamera(focused) {
 
   const activeTower = state.tvTowers[state.activeTowerIndex];
   
-  // Position camera on the tower
-  camera.position.copy(activeTower);
-
-  // Smoothly point the camera target at the followed car
-  const target = new THREE.Vector3(carPos.x, 6, carPos.z);
-  controls.target.lerp(target, 0.08);
-  camera.lookAt(controls.target);
-
-  // Apply a subtle panning handheld camera shake (real operator effect)
-  const shakeTime = now * 0.0025;
-  const shakeX = Math.sin(shakeTime * 0.7) * 0.0016 * state.zoomScale;
-  const shakeY = Math.cos(shakeTime * 0.9) * 0.0016 * state.zoomScale;
-  camera.rotateX(shakeY);
-  camera.rotateY(shakeX);
+  // Zoom moves the camera along its line to the car, then smoothly track the car
+  rig.target.lerp(new THREE.Vector3(carPos.x, 6, carPos.z), 0.08);
+  rig.position.copy(rig.target).addScaledVector(
+    new THREE.Vector3().subVectors(activeTower, rig.target), Math.min(1.4, state.zoomScale)
+  );
 }
 
 function applyFollowCamera(focused) {
-  const { driver, sample } = focused;
-  const ahead = sampleAt(driver.samples, state.elapsed + 0.4);
-  const heading = getSampleHeading(sample, ahead);
-  const target = new THREE.Vector3(sample.x, 18, sample.y);
+  const car = state.cars.get(focused.driver.code);
+  const zoom = Math.max(0.2, state.zoomScale);
+  const heading = car.userData.heading ?? 0;
+  const { x, z } = car.position;
+  const target = new THREE.Vector3(x, Math.min(14 * zoom, 14), z);
   const desired = new THREE.Vector3(
-    sample.x - heading.x * 95 * state.zoomScale,
-    52 * state.zoomScale,
-    sample.y - heading.y * 95 * state.zoomScale
+    x + Math.sin(heading) * 95 * zoom,
+    52 * zoom,
+    z + Math.cos(heading) * 95 * zoom
   );
-  camera.position.lerp(desired, 0.11);
-  controls.target.lerp(target, 0.16);
-  camera.lookAt(controls.target);
+  const follow = Math.min(1, 0.07 * THREE.MathUtils.clamp(state.speed, 1, 5));
+  state.rig.position.lerp(desired, follow);
+  state.rig.target.lerp(target, follow * 1.4);
 }
 
 function applyBroadcastCamera(sample, secondSample) {
@@ -2114,19 +2459,10 @@ function applyBroadcastCamera(sample, secondSample) {
     (secondSample ? 118 : 88) * state.zoomScale,
     focusY - ahead.y * 155 * state.zoomScale
   );
-  camera.position.lerp(desired, 0.055);
-  controls.target.lerp(target, 0.095);
-  camera.lookAt(controls.target);
+  state.rig.position.lerp(desired, 0.055);
+  state.rig.target.lerp(target, 0.095);
 }
 
-function getSampleHeading(sample, ahead) {
-  const direction = new THREE.Vector2(
-    (ahead?.x ?? sample.x + 1) - sample.x,
-    (ahead?.y ?? sample.y) - sample.y
-  );
-  if (direction.lengthSq() < 0.001) return new THREE.Vector2(0, 1);
-  return direction.normalize();
-}
 
 // ─── Broadcast logic ──────────────────────────────────────────────────────────
 
@@ -2134,7 +2470,7 @@ function updateBroadcastFocus(positions, ranks) {
   const nowMs = performance.now();
 
   // Only focus on active (non-stalled) drivers
-  const activePositions = positions.filter(p => !p.isStalled);
+  const activePositions = positions.filter(p => p.phase === 'racing');
   if (activePositions.length === 0) return;
 
   const rankChange = activePositions.find((item) => {
@@ -2166,10 +2502,9 @@ function findBestBattle(positions) {
     const leaderItem = positions[i];
     const chaser = positions[i + 1];
 
-    // Ignore battles involving stalled cars
-    if (leaderItem.isStalled || chaser.isStalled) continue;
+    if (leaderItem.phase !== 'racing' || chaser.phase !== 'racing') continue;
 
-    const gap = Math.abs(progressScore(leaderItem.sample) - progressScore(chaser.sample));
+    const gap = Math.abs(leaderItem.score - chaser.score);
     const speedDelta = Math.max(0, chaser.sample.speed - leaderItem.sample.speed);
     const score = gap - speedDelta * 2.4;
     if (!best || score < best.score) {
@@ -2181,11 +2516,9 @@ function findBestBattle(positions) {
 
 function findClosestBattle(focused, positions) {
   let closest = null;
-  const focusedScore = progressScore(focused.sample);
   positions.forEach((item) => {
     if (item.driver.code === focused.driver.code) return;
-    if (item.isStalled) return; // Ignore stalled cars
-    const gap = Math.abs(focusedScore - progressScore(item.sample));
+    const gap = Math.abs(focused.score - item.score);
     if (!closest || gap < closest.gap) {
       closest = { ...item, gap };
     }
@@ -2195,124 +2528,44 @@ function findClosestBattle(focused, positions) {
 
 // ─── Telemetry interpolation ──────────────────────────────────────────────────
 
-function sampleAt(samples, elapsed) {
-  if (elapsed <= samples[0].t) return samples[0];
-  if (elapsed >= samples[samples.length - 1].t) return samples[samples.length - 1];
-  let low = 0;
-  let high = samples.length - 1;
-  while (low < high - 1) {
-    const mid = Math.floor((low + high) / 2);
-    if (samples[mid].t <= elapsed) low = mid;
-    else high = mid;
-  }
 
-  const a = samples[low];
-  const b = samples[Math.min(low + 1, samples.length - 1)];
-  const span = Math.max(0.001, b.t - a.t);
-  const mix = (elapsed - a.t) / span;
-  return {
-    t: elapsed,
-    lap: a.lap,
-    position: a.position,
-    x: THREE.MathUtils.lerp(a.x, b.x, mix),
-    y: THREE.MathUtils.lerp(a.y, b.y, mix),
-    speed: THREE.MathUtils.lerp(a.speed, b.speed, mix),
-    throttle: THREE.MathUtils.lerp(a.throttle, b.throttle, mix),
-    brake: THREE.MathUtils.lerp(a.brake, b.brake, mix),
-    distance: interpolateOptional(a.distance, b.distance, mix),
-    relativeDistance: interpolateOptional(a.relativeDistance, b.relativeDistance, mix)
-  };
-}
-
-function updateTrail(driver, sample, drsActive) {
+function updateTrail(driver, position, sample, drsActive) {
   const trail = state.trails.get(driver.code);
-  trail.positions.copyWithin(3, 0, trail.positions.length - 3);
-  trail.positions[0] = sample.x;
-  trail.positions[1] = 2.5; // consistent y-elevation for trail (above ground)
-  trail.positions[2] = sample.y;
-  trail.line.geometry.attributes.position.needsUpdate = true;
-  trail.line.geometry.setDrawRange(0, 30); // limit to 30 points for perf
-
-  if (trail.line.material) {
-    if (sample.brake > 0.1) {
-      trail.line.material.color.set('#ff1100'); // Hot glowing red
-      trail.line.material.opacity = 0.85;
-    } else if (drsActive) {
-      trail.line.material.color.set('#00f2ff'); // Neon aerodynamic cyan
-      trail.line.material.opacity = 0.85;
-    } else {
-      trail.line.material.color.set(driver.teamColor); // F1 Team color
-      trail.line.material.opacity = 0.45;
+  const { positions, line } = trail;
+  const jumped = (position.x - positions[0]) ** 2 + (position.z - positions[2]) ** 2 > 900;
+  if (!trail.seeded || jumped) {
+    // Collapse the trail onto the car so a seek does not draw a line across the map
+    for (let i = 0; i < positions.length; i += 3) {
+      positions[i] = position.x;
+      positions[i + 1] = 2.5;
+      positions[i + 2] = position.z;
     }
+    trail.seeded = true;
+  }
+  positions.copyWithin(3, 0, positions.length - 3);
+  positions[0] = position.x;
+  positions[1] = 2.5; // consistent y-elevation for trail (above ground)
+  positions[2] = position.z;
+  line.geometry.attributes.position.needsUpdate = true;
+  line.geometry.setDrawRange(0, 30); // limit to 30 points for perf
+
+  if (sample.brake > 0.1) {
+    line.material.color.set('#ff1100'); // Hot glowing red
+    line.material.opacity = 0.85;
+  } else if (drsActive) {
+    line.material.color.set('#00f2ff'); // Neon aerodynamic cyan
+    line.material.opacity = 0.85;
+  } else {
+    line.material.color.set(driver.teamColor); // F1 Team color
+    line.material.opacity = 0.45;
   }
 }
 
-function progressScore(sample) {
-  if (sample.position !== undefined) {
-    const position = Number.isFinite(sample.position) && sample.position > 0 ? sample.position : 99;
-    return -position * 1_000_000_000 + (Number.isFinite(sample.distance) ? sample.distance : 0);
-  }
-  if (Number.isFinite(sample.distance)) {
-    return sample.distance;
-  }
-  if (!state.trackMetrics) return sample.t;
-  return (sample.lap - 1) * state.trackMetrics.totalLength + progressAlongTrack(sample.x, sample.y);
-}
 
-function interpolateOptional(a, b, mix) {
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return undefined;
-  return THREE.MathUtils.lerp(a, b, mix);
-}
 
 // ─── Track metrics ────────────────────────────────────────────────────────────
 
-function buildTrackMetrics(centerline) {
-  const points = centerline.map(([x, y]) => ({ x, y }));
-  const cumulative = [0];
-  const segmentLengths = [];
 
-  for (let i = 0; i < points.length; i += 1) {
-    const current = points[i];
-    const next = points[(i + 1) % points.length];
-    const length = Math.hypot(next.x - current.x, next.y - current.y);
-    segmentLengths.push(length);
-    cumulative.push(cumulative[i] + length);
-  }
-
-  return {
-    points,
-    cumulative,
-    segmentLengths,
-    totalLength: cumulative[cumulative.length - 1]
-  };
-}
-
-function progressAlongTrack(x, y) {
-  const { points, cumulative, segmentLengths } = state.trackMetrics;
-  let bestDistance = 0;
-  let bestDistanceSq = Infinity;
-
-  for (let i = 0; i < points.length; i += 1) {
-    const start = points[i];
-    const end = points[(i + 1) % points.length];
-    const dx = end.x - start.x;
-    const dy = end.y - start.y;
-    const segmentLengthSq = dx * dx + dy * dy;
-    const projection = segmentLengthSq === 0
-      ? 0
-      : THREE.MathUtils.clamp(((x - start.x) * dx + (y - start.y) * dy) / segmentLengthSq, 0, 1);
-    const projectedX = start.x + dx * projection;
-    const projectedY = start.y + dy * projection;
-    const distanceSq = (x - projectedX) ** 2 + (y - projectedY) ** 2;
-
-    if (distanceSq < bestDistanceSq) {
-      bestDistanceSq = distanceSq;
-      bestDistance = cumulative[i] + segmentLengths[i] * projection;
-    }
-  }
-
-  return bestDistance;
-}
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
@@ -2446,6 +2699,8 @@ function updateMiniMap() {
     });
   }
 
+  drawMiniMapFlags(ctx, mapCoords);
+
   // Draw start grid marker
   const { cx: scx, cy: scy } = mapCoords(pts[0].x, pts[0].y);
   ctx.fillStyle = '#ef3f3f';
@@ -2459,7 +2714,7 @@ function updateMiniMap() {
   // Draw driver dots
   if (state.lastPositions && state.lastPositions.length) {
     state.lastPositions.forEach(pos => {
-      if (pos.isStalled) return; // DNF cars are hidden
+      if (pos.isGone) return;
       
       const { cx, cy } = mapCoords(pos.sample.x, pos.sample.y);
       const isFollowed = pos.driver.code === state.followDriver;
@@ -2494,4 +2749,24 @@ function updateMiniMap() {
       ctx.shadowBlur = 0; // reset shadow
     });
   }
+}
+
+function drawMiniMapFlags(ctx, mapCoords) {
+  const { flag = null, active = [] } = state.flag ?? {};
+  const { totalLength } = state.trackMetrics;
+  const draw = (s0, s1, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    for (let s = s0; s <= s1; s += 6) {
+      const p = pointAt(state.trackMetrics, s, 0);
+      const { cx, cy } = mapCoords(p.x, p.y);
+      if (s === s0) ctx.moveTo(cx, cy);
+      else ctx.lineTo(cx, cy);
+    }
+    ctx.stroke();
+  };
+  if (flag === 'red') draw(0, totalLength + 6, FLAG_COLORS.red);
+  else if (flag === 'sc' || flag === 'vsc') draw(0, totalLength + 6, 'rgba(255, 176, 0, 0.55)');
+  active.forEach((yellow) => draw(yellow.s0, yellow.s1, FLAG_COLORS.yellow));
 }

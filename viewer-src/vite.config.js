@@ -1,7 +1,14 @@
 import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
 
+// The page itself is ../index.html. This only builds its script and stylesheet, keeping the
+// file names that page links to. Bump the ?v= in ../index.html after a build to beat caches.
 export default defineConfig({
-  plugins: [react()],
-  base: './', // Ensures relative assets paths are generated for subfolder deployments
+  build: {
+    outDir: '../assets',
+    emptyOutDir: false,
+    rollupOptions: {
+      input: 'src/main.js',
+      output: { entryFileNames: 'index-oRgF-m0b.js', assetFileNames: 'index-DxN6nIHo[extname]' }
+    }
+  }
 });

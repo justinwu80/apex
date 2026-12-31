@@ -9,14 +9,21 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-    <script type="module" crossorigin src="./assets/index-oRgF-m0b.js?v=apex-v3-supersmooth"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-DxN6nIHo.css">
-    <link rel="stylesheet" href="./apex-chrome.css">
+    <script type="module" crossorigin src="./assets/index-oRgF-m0b.js?v=apex-v4"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-DxN6nIHo.css?v=apex-v4">
+    <link rel="stylesheet" href="./apex-chrome.css?v=apex-v4">
   </head>
   <body>
     <div id="app">
       <a class="portfolio-back" href="../">← Justin Wu · Portfolio</a>
       <canvas id="scene"></canvas>
+
+      <div id="flagBanner" class="flag-banner hidden" role="status">
+        <span id="flagLabel" class="flag-label"></span>
+        <span id="flagDetail" class="flag-detail"></span>
+        <button id="flagSkip" class="flag-skip" type="button" hidden>Skip to restart</button>
+      </div>
+
       <aside class="control-panel">
         <header class="event-header">
           <div>
@@ -27,19 +34,19 @@
         </header>
         <p class="pipeline-note">131 races, 2020–2025 · Track-aligned Kalman smoothing · Side-by-side overtakes · 0.5x–64x</p>
 
-        <div id="weatherWidget" class="weather-widget">
-          <div class="weather-main"><span class="weather-icon">⛅</span><span class="weather-label">Loading…</span></div>
-        </div>
+        <div id="weatherWidget" class="weather-widget" hidden></div>
 
         <section class="timeline">
           <div class="time-readout">
             <span id="clock">Lap 1 · 00:00.0</span>
             <span id="leader">HAM</span>
           </div>
-          <input id="scrubber" type="range" min="0" max="1000" value="0" />
+          <input id="scrubber" type="range" min="0" max="1000" step="0.1" value="0" aria-label="Race time" />
+          <div id="flagBand" class="flag-band" aria-hidden="true"></div>
           <div class="transport">
-            <button id="playPause" class="icon-button" title="Play or pause replay" aria-label="Play or pause replay"></button>
+            <button id="playPause" class="icon-button" title="Play or pause (Space)" aria-label="Play or pause replay"></button>
             <button id="reset" class="icon-button" title="Restart replay" aria-label="Restart replay"></button>
+            <button id="nextIncident" class="icon-button" title="Next incident (N)" aria-label="Jump to next incident"></button>
             <button id="muteButton" class="icon-button" title="Mute/Unmute audio" aria-label="Mute/Unmute audio"></button>
             <label class="speed-control" title="Playback speed">
               <span>Speed</span>
@@ -55,6 +62,7 @@
               </select>
             </label>
           </div>
+          <div id="raceLog" class="race-log hidden" aria-label="Race control messages"></div>
         </section>
 
         <section class="view-controls" aria-label="Race and camera controls">
@@ -77,8 +85,9 @@
           </label>
           <label class="select-control" title="Camera zoom">
             <span>Zoom</span>
-            <input type="range" id="zoomSlider" min="0.3" max="2.2" step="0.05" value="1.0" style="width: 100%; accent-color: var(--accent); margin: 0; cursor: pointer;">
+            <input type="range" id="zoomSlider" min="0.1" max="2.2" step="0.01" value="1.0" style="width: 100%; accent-color: var(--accent); margin: 0; cursor: pointer;">
           </label>
+          <p class="view-hint">Drag to spin the camera, scroll to zoom, double-click to reset.</p>
         </section>
 
         <div class="section-divider"></div>
